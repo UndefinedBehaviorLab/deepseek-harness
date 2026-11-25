@@ -34,6 +34,7 @@ import type {
   Models,
   ModelThinkingLevel,
   MutableModels,
+  Provider,
   SimpleStreamOptions,
   ThinkingLevel,
 } from '@earendil-works/pi-ai'
@@ -58,8 +59,12 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
+import { resolveRouteModels } from './catalog.ts'
+import { DEFAULT_CONTEXT_WINDOW, DEFAULT_INPUT, DEFAULT_MAX_TOKENS } from './config.ts'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
 import { requestImageTarget, toPiContext } from './context.ts'
+import { discoverModels } from './discovery.ts'
+import { buildProvider } from './provider.ts'
 import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
 import { toStreamChunks } from './stream.ts'
 
@@ -113,6 +118,8 @@ export interface PiAiAdapterOptions {
    * conversion because its stored replay state is unusable by this build.
    */
   onReplayDegrade?: (detail: { provider: string; model: string; reason: string }) => void
+  /** Report one discovery read that failed while listing models. */
+  onDiscoveryFailure?: (provider: string, error: unknown) => void
 }
 
 /** The two auth injectables a pi-ai collection is built with. */
@@ -230,6 +237,14 @@ function requestHeaders(headers: Readonly<Record<string, string>> | undefined): 
  */
 export class PiAiAdapter extends LlmAdapter {
   private snapshot: PiAiSnapshot | undefined
+  /** Providers materialized from endpoint discovery, keyed by route and profile identity. */
+  private readonly discovered = new Map<string, {
+    readonly profile: ResolvedPiAiProviderProfile
+    readonly provider: Provider
+    readonly at: number
+  }>()
+  /** Discovery reads in flight per route, shared by concurrent callers. */
+  private readonly discovering = new Map<string, Promise<void>>()
 
   constructor(private readonly config: PiAiAdapterOptions) {
     super()
@@ -252,11 +267,125 @@ export class PiAiAdapter extends LlmAdapter {
     const profiles = this.config.profiles()
     if (this.snapshot?.profiles === profiles) return this.snapshot
     const models: MutableModels = createModels(this.config.auth)
+    for (const [route, entry] of this.discovered) {
+      if (profiles.get(route) !== entry.profile) this.discovered.delete(route)
+    }
     for (const profile of profiles.values()) {
-      if (profile.piProvider !== undefined) models.setProvider(profile.piProvider)
+      const discovered = this.discovered.get(profile.provider)
+      const provider = discovered?.profile === profile ? discovered.provider : profile.piProvider
+      if (provider !== undefined) models.setProvider(provider)
     }
     this.snapshot = { profiles, models }
     return this.snapshot
+  }
+
+  /**
+   * Refresh a discovery route's models when its cached read is absent or expired.
+   * Concurrent callers share one read; a configuration change during the read
+   * discards its result.
+   * @param provider - route key.
+   * @param signal - caller cancellation of the read.
+   */
+  private async ensureModels(provider: string, signal?: AbortSignal): Promise<void> {
+    const profile = this.config.profiles().get(provider)
+    if (profile === undefined || !profile.discoverModels) return
+    const cached = this.discovered.get(provider)
+    if (cached?.profile === profile && Date.now() - cached.at < profile.discoveryTtlMs) return
+    const inflight = this.discovering.get(provider)
+    if (inflight !== undefined) {
+      await inflight
+      return
+    }
+    const read = this.readModels(provider, profile, signal).finally(() => { this.discovering.delete(provider) })
+    this.discovering.set(provider, read)
+    await read
+  }
+
+  /** Read, materialize, and publish one discovery route's models. */
+  private async readModels(
+    provider: string,
+    profile: ResolvedPiAiProviderProfile,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const apiKey = await this.config.resolveApiKey(provider, profile)
+    const routeApi = profile.api
+    const routeBaseURL = profile.baseURL
+    if (apiKey === undefined || routeApi === undefined || routeBaseURL === undefined) return
+    const baseURL = profile.discoveryBaseURL ?? routeBaseURL
+    const api = profile.discoveryApi ?? routeApi
+    const timeout = AbortSignal.timeout(profile.discoveryTimeoutMs)
+    const discovered = await discoverModels({
+      provider,
+      baseURL,
+      api,
+      signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+    }, () => ({
+      headers: profile.headers,
+      resolveApiKey: () => Promise.resolve(apiKey),
+    }))
+    // A configuration change selected a different profile; this read no longer answers it.
+    if (this.config.profiles().get(provider) !== profile) return
+    if (discovered.length === 0) {
+      this.discovered.delete(provider)
+      this.snapshot = undefined
+      return
+    }
+    const catalog = resolveRouteModels({
+      provider,
+      api: routeApi,
+      baseURL: routeBaseURL,
+      models: discovered.map((model) => {
+        // Configured overrides land by id; schemastery materializes absent
+        // dicts and arrays, so an empty one states nothing and is ignored.
+        const override = profile.modelOverrides?.[model.id]
+        const overrideEfforts = override?.reasoningEfforts
+        // A per-model declaration wins; an empty materialized dict states
+        // nothing, so the route-level discovery declaration answers instead.
+        const chosenEfforts = overrideEfforts === false
+          || (overrideEfforts !== undefined && Object.keys(overrideEfforts).length > 0)
+          ? overrideEfforts
+          : profile.discoveryReasoningEfforts
+        const reasoningEfforts = chosenEfforts === false
+          ? false
+          : chosenEfforts !== undefined && Object.keys(chosenEfforts).length > 0 ? chosenEfforts : undefined
+        const input = override?.input !== undefined && override.input.length > 0
+          ? [...override.input]
+          : model.inputModalities === undefined ? undefined : [...model.inputModalities]
+        const compat = override?.compat !== undefined && Object.keys(override.compat).length > 0
+          ? override.compat
+          : undefined
+        return {
+          id: model.id,
+          // A provider-qualified id names its upstream; keep it visible instead of
+          // letting the endpoint's display name hide which provider answers.
+          ...model.id.includes('/')
+            ? { name: model.id }
+            : model.name === undefined ? {} : { name: model.name },
+          ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
+          ...model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens },
+          ...input === undefined ? {} : { input },
+          ...override?.name === undefined ? {} : { name: override.name },
+          ...override?.contextWindow === undefined ? {} : { contextWindow: override.contextWindow },
+          ...override?.maxTokens === undefined ? {} : { maxTokens: override.maxTokens },
+          ...reasoningEfforts === undefined ? {} : { reasoningEfforts },
+          ...compat === undefined ? {} : { compat },
+        }
+      }),
+      ...profile.compat === undefined ? {} : { compat: profile.compat },
+      defaultContextWindow: profile.defaultContextWindow ?? DEFAULT_CONTEXT_WINDOW,
+      defaultMaxTokens: profile.defaultMaxTokens ?? DEFAULT_MAX_TOKENS,
+      defaultInput: [...profile.defaultInput ?? DEFAULT_INPUT],
+    }, 'deferred', { allowEmpty: true })
+    const piProvider = buildProvider({
+      provider,
+      displayName: profile.displayName,
+      api: routeApi,
+      baseURL: routeBaseURL,
+      models: catalog.models,
+      namesCredential: profile.apiKeyEnv !== undefined,
+    })
+    this.discovered.set(provider, { profile, provider: piProvider, at: Date.now() })
+    this.snapshot = undefined
   }
 
   /** The profile for one route within one snapshot, or the not-owned failure. */
@@ -294,6 +423,14 @@ export class PiAiAdapter extends LlmAdapter {
 
   override listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     return Promise.resolve().then(async () => {
+      try { await this.ensureModels(provider) } catch (error: unknown) {
+        // A missing key already suppresses the route's models below; any other
+        // discovery failure is reported once and leaves the route empty.
+        if (!(error instanceof LlmError && error.code === 'MISSING_CREDENTIAL')) {
+          this.config.onDiscoveryFailure?.(provider, error)
+        }
+        return []
+      }
       const snapshot = this.current()
       const profile = this.profileOf(snapshot, provider)
       try { await this.config.resolveApiKey(provider, profile) }
@@ -316,9 +453,9 @@ export class PiAiAdapter extends LlmAdapter {
     model: string,
     _signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
-    return Promise.resolve().then(() => {
-      const snapshot = this.current()
-      return this.modelInfo(snapshot, provider, model)
+    return Promise.resolve().then(async () => {
+      await this.ensureModels(provider, _signal)
+      return this.modelInfo(this.current(), provider, model)
     })
   }
 
@@ -343,14 +480,36 @@ export class PiAiAdapter extends LlmAdapter {
 
   override prepareCall(provider: string, model: string, _signal?: AbortSignal): Promise<PreparedAdapterCall> {
     const snapshot = this.current()
-    return Promise.resolve({
-      model: this.modelInfo(snapshot, provider, model),
-      stream: options => this.streamWithSnapshot(options, snapshot),
+    // A route with a settled catalog captures it synchronously, so a
+    // configuration change cannot reach a prepared call. Only a discovery
+    // route needs the async read before it can name its model.
+    if (snapshot.profiles.get(provider)?.discoverModels !== true) {
+      return Promise.resolve({
+        model: this.modelInfo(snapshot, provider, model),
+        stream: options => this.streamWithSnapshot(options, snapshot),
+      })
+    }
+    return Promise.resolve().then(async () => {
+      await this.ensureModels(provider, _signal)
+      const discovered = this.current()
+      return {
+        model: this.modelInfo(discovered, provider, model),
+        stream: options => this.streamWithSnapshot(options, discovered),
+      }
     })
   }
 
   stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    return this.streamWithSnapshot(options, this.current())
+    const snapshot = this.current()
+    if (snapshot.profiles.get(options.provider)?.discoverModels !== true) {
+      return this.streamWithSnapshot(options, snapshot)
+    }
+    return this.streamAfterDiscovery(options)
+  }
+
+  private async * streamAfterDiscovery(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    await this.ensureModels(options.provider, options.signal)
+    yield* this.streamWithSnapshot(options, this.current())
   }
 
   private async * streamWithSnapshot(

@@ -224,6 +224,10 @@ export function apply(ctx: Context, config: Config): void {
       hostPath => ctx.get('fs')?.processPathFromHostPath(hostPath),
       ref,
     ),
+    onDiscoveryFailure: (provider, error) => {
+      ctx.logger.warn(`llm-pi-ai: model discovery failed for route "${provider}"`)
+      ctx.logger.warn(error)
+    },
     onReplayDegrade: ({ provider, model, reason }) => {
       ctx.logger.warn(
         `llm-pi-ai: unusable replay state on assistant history for route "${provider}/${model}";`

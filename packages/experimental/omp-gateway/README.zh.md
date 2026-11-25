@@ -38,16 +38,15 @@ kind: "package-reference"
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
     providers:
-      anthropic-gateway:
-        displayName: Anthropic (omp gateway)
-        api: anthropic-messages
-        baseURL: http://127.0.0.1:4000
+      omp-gateway:
+        displayName: omp gateway
+        api: openai-completions
+        baseURL: http://127.0.0.1:4000/v1
         apiKeyEnv: OMP_GATEWAY_TOKEN
-        models:
-          - id: anthropic/claude-sonnet-4-5
-            contextWindow: 200000
-            maxTokens: 64000
+        discoverModels: true
 ```
+
+gateway 对模型请求与模型发现都使用 `Authorization: Bearer <token>`，因此路由采用 OpenAI 兼容线协议并把 baseURL 设为 `/v1`：该客户端发送 Bearer，发现请求读取 `GET {baseURL}/models`。若路由配置为 `anthropic-messages`，它会发送 `x-api-key`，gateway 会拒绝。
 
 默认开启 `publishToken`：就绪后插件读取 `<configDir>/auth-gateway.token`，写入凭据服务的 `tokenRef`；`llm-pi-ai` 路由按请求解析该引用。
 

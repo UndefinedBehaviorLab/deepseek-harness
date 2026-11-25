@@ -38,16 +38,15 @@ Mount `subprocess` and this plugin in the profile, then point a `llm-pi-ai` prov
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
     providers:
-      anthropic-gateway:
-        displayName: Anthropic (omp gateway)
-        api: anthropic-messages
-        baseURL: http://127.0.0.1:4000
+      omp-gateway:
+        displayName: omp gateway
+        api: openai-completions
+        baseURL: http://127.0.0.1:4000/v1
         apiKeyEnv: OMP_GATEWAY_TOKEN
-        models:
-          - id: anthropic/claude-sonnet-4-5
-            contextWindow: 200000
-            maxTokens: 64000
+        discoverModels: true
 ```
+
+The gateway authenticates both model requests and model discovery with `Authorization: Bearer <token>`, so the route uses the OpenAI-compatible wire and a `/v1` base URL: that client sends Bearer, and its discovery reads `GET {baseURL}/models`. A route configured as `anthropic-messages` would send `x-api-key`, which the gateway refuses.
 
 With `publishToken` on (the default), the plugin reads `<configDir>/auth-gateway.token` after readiness and stores it in the credential service under `tokenRef`. The `llm-pi-ai` route resolves that reference per request.
 

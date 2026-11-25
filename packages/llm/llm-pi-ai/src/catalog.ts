@@ -852,11 +852,13 @@ export interface RouteCatalog {
  * `providers: { deepseek: { apiKeyEnv: … } }` profile working untouched.
  * @param request - the route-level catalog facts.
  * @param validation - strict writes reject every error; deferred reads retain model diagnostics.
+ * @param options - `allowEmpty` admits a route whose models are discovered at runtime.
  * @returns the materialized models and the explicitly configured request caps.
  */
 export function resolveRouteModels(
   request: RouteCatalogRequest,
   validation: 'strict' | 'deferred' = 'strict',
+  options: { readonly allowEmpty?: boolean } = {},
 ): RouteCatalog {
   const { provider } = request
   const defaults = catalogModels(provider)
@@ -897,7 +899,7 @@ export function resolveRouteModels(
   const entries: readonly PiAiModelProfile[] = configured.length > 0
     ? configured
     : [...defaults.values()].map(model => ({ id: model.id, ...overrides[model.id] }))
-  if (entries.length === 0) {
+  if (entries.length === 0 && options.allowEmpty !== true) {
     invalid(provider, 'resolves no models; the installed catalog does not describe this route, so its models'
       + ' must be listed in configuration')
   }

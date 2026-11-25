@@ -1826,7 +1826,7 @@ export interface Config extends ProtocolConfig {
 
 - `inject`: `llm`
 - `refs`: `Api` (`@earendil-works/pi-ai`) · `CacheRetention` (`@earendil-works/pi-ai`) · `Model` (`@earendil-works/pi-ai`) · `ModelThinkingLevel` (`@earendil-works/pi-ai`) · `OpenAICompletionsCompat` (`@earendil-works/pi-ai`) · [`RetryPolicyConfig`](../packages/llm/llm/src/index.ts) · `ThinkingBudgets` (`@earendil-works/pi-ai`) · `Transport` (`@earendil-works/pi-ai`) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/llm/llm-pi-ai/src/config.ts:222`](../packages/llm/llm-pi-ai/src/config.ts)
+- `source`: [`packages/llm/llm-pi-ai/src/config.ts:253`](../packages/llm/llm-pi-ai/src/config.ts)
 
 ```ts config-catalog
 /** Plugin configuration: the provider routes this instance owns. */
@@ -1868,6 +1868,31 @@ export interface PiAiProviderProfile {
    * model the catalog does not describe is refused rather than skipped.
    */
   modelOverrides?: Record<string, PiAiModelOverride>
+  /**
+   * Discover this route's models from its endpoint instead of listing them.
+   * The adapter reads the listing at {@link discoveryBaseURL} using
+   * {@link discoveryApi} and the route credential, materializes the returned
+   * models through the same catalog path as a `models` list, and refreshes the
+   * result after {@link discoveryTtlMs}.
+   * Refused beside `models` and on a route without `api` and `baseURL`.
+   */
+  discoverModels?: boolean
+  /** Endpoint interrogated for the listing; defaults to `baseURL`. */
+  discoveryBaseURL?: string
+  /** Protocol used to read the listing; defaults to `api`. */
+  discoveryApi?: string
+  /**
+   * Selectable reasoning efforts applied to every discovered model that has no
+   * `modelOverrides` entry of its own. The listing endpoint does not report
+   * reasoning support, so a gateway whose models all accept the same levels
+   * declares them once here instead of per model. `false` declares every
+   * discovered model non-reasoning; omission leaves them without the control.
+   */
+  discoveryReasoningEfforts?: false | PiAiReasoningEfforts
+  /** Deadline for one discovery read in milliseconds. */
+  discoveryTimeoutMs?: number
+  /** Lifetime of a successful discovery result in milliseconds. */
+  discoveryTtlMs?: number
   /**
    * pi-ai wire-compatibility switches defaulting every model on this route
    * whose protocol declares them; each model's own `compat` overrides per
@@ -1982,6 +2007,16 @@ export interface PiAiModelProfile {
 export type PiAiModelOverride = Omit<PiAiModelProfile, 'id'>
 
 /**
+ * Selectable reasoning efforts for one model: each key is a level the model
+ * offers (and selectors show), and its value is the wire spelling dispatch
+ * sends for it. `off` alone may leave its value empty — "supported, send
+ * nothing" — because for most providers not thinking is the parameter's
+ * absence; every other declared level must name a wire value. A level absent
+ * from the dict is not offered.
+ */
+export type PiAiReasoningEfforts = Partial<Record<ModelThinkingLevel, string | null>>
+
+/**
  * pi-ai wire-compatibility switches, set on the route (its models' default) or
  * per model (winning over the route, field by field).
  *
@@ -2075,16 +2110,6 @@ export interface PiAiCompatProfile {
 
 /** One request modality a pi-ai model may accept. */
 export type PiAiModality = Model<Api>['input'][number]
-
-/**
- * Selectable reasoning efforts for one model: each key is a level the model
- * offers (and selectors show), and its value is the wire spelling dispatch
- * sends for it. `off` alone may leave its value empty — "supported, send
- * nothing" — because for most providers not thinking is the parameter's
- * absence; every other declared level must name a wire value. A level absent
- * from the dict is not offered.
- */
-export type PiAiReasoningEfforts = Partial<Record<ModelThinkingLevel, string | null>>
 
 /** One reasoning-dispatch wire format a profile may name. */
 export type PiAiThinkingFormat = NonNullable<OpenAICompletionsCompat['thinkingFormat']>

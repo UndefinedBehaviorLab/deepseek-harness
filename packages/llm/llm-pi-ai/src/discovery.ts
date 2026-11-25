@@ -83,6 +83,9 @@ interface ListingEntry {
   max_tokens?: unknown
   max_output_tokens?: unknown
   maxTokens?: unknown
+  input_modalities?: unknown
+  input?: unknown
+  modalities?: unknown
   limit?: ListingLimit | null
   top_provider?: ListingTopProvider | null
 }
@@ -91,6 +94,16 @@ interface ListingEntry {
 function capacity(...candidates: readonly unknown[]): number | undefined {
   for (const candidate of candidates) {
     if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) return candidate
+  }
+  return undefined
+}
+
+/** Declared input modalities narrowed to the types a model descriptor accepts. */
+function inputModalities(...candidates: readonly unknown[]): ('text' | 'image')[] | undefined {
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate)) continue
+    const accepted = candidate.filter((value): value is 'text' | 'image' => value === 'text' || value === 'image')
+    if (accepted.length > 0) return accepted
   }
   return undefined
 }
@@ -219,11 +232,13 @@ function readListing(body: unknown): LlmDiscoveredModel[] {
       entry?.limit?.output,
       entry?.top_provider?.max_completion_tokens,
     )
+    const modalities = inputModalities(entry?.input_modalities, entry?.input, entry?.modalities)
     models.push({
       id,
       name,
       ...contextWindow === undefined ? {} : { contextWindow },
       ...maxTokens === undefined ? {} : { maxTokens },
+      ...modalities === undefined ? {} : { inputModalities: modalities },
     })
   }
   return models

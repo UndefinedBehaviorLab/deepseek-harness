@@ -118,6 +118,31 @@ export interface PiAiProviderProfile {
    */
   modelOverrides?: Record<string, PiAiModelOverride>
   /**
+   * Discover this route's models from its endpoint instead of listing them.
+   * The adapter reads the listing at {@link discoveryBaseURL} using
+   * {@link discoveryApi} and the route credential, materializes the returned
+   * models through the same catalog path as a `models` list, and refreshes the
+   * result after {@link discoveryTtlMs}.
+   * Refused beside `models` and on a route without `api` and `baseURL`.
+   */
+  discoverModels?: boolean
+  /** Endpoint interrogated for the listing; defaults to `baseURL`. */
+  discoveryBaseURL?: string
+  /** Protocol used to read the listing; defaults to `api`. */
+  discoveryApi?: string
+  /**
+   * Selectable reasoning efforts applied to every discovered model that has no
+   * `modelOverrides` entry of its own. The listing endpoint does not report
+   * reasoning support, so a gateway whose models all accept the same levels
+   * declares them once here instead of per model. `false` declares every
+   * discovered model non-reasoning; omission leaves them without the control.
+   */
+  discoveryReasoningEfforts?: false | PiAiReasoningEfforts
+  /** Deadline for one discovery read in milliseconds. */
+  discoveryTimeoutMs?: number
+  /** Lifetime of a successful discovery result in milliseconds. */
+  discoveryTtlMs?: number
+  /**
    * pi-ai wire-compatibility switches defaulting every model on this route
    * whose protocol declares them; each model's own `compat` overrides per
    * field. What neither sets keeps the installed catalog entry's value, then
@@ -210,6 +235,12 @@ export interface ResolvedPiAiProviderProfile
   catalogError?: string
   /** Per-model failures reported before attempting a request. */
   modelErrors: ReadonlyMap<string, string>
+  /** Whether this route discovers its models from its endpoint. */
+  discoverModels: boolean
+  /** Deadline for one discovery read in milliseconds. */
+  discoveryTimeoutMs: number
+  /** Lifetime of a successful discovery result in milliseconds. */
+  discoveryTtlMs: number
   /**
    * Per-request output caps this profile explicitly configured, by model id.
    * The seam materializes one only into a request that names no cap of its
@@ -330,6 +361,12 @@ const profile = z.object({
   baseURL: z.string(),
   models: z.array(modelProfile),
   modelOverrides: z.dict(modelOverride),
+  discoverModels: z.boolean().default(false),
+  discoveryBaseURL: z.string(),
+  discoveryApi: z.string(),
+  discoveryReasoningEfforts: z.union([z.const(false), reasoningEfforts]),
+  discoveryTimeoutMs: z.natural().default(5_000),
+  discoveryTtlMs: z.natural().default(60_000),
   compat: compatProfile,
   defaultContextWindow: z.number().step(1).min(1).default(DEFAULT_CONTEXT_WINDOW),
   defaultMaxTokens: z.number().step(1).min(1).default(DEFAULT_MAX_TOKENS),
@@ -426,6 +463,43 @@ export function resolveProfiles(
       throw new Error(`llm-pi-ai: provider "${provider}" has an empty displayName`)
     }
     assertValidHeaders(provider, source.headers)
+    const discoverModels = source.discoverModels === true
+    if (discoverModels) {
+      if ((source.models?.length ?? 0) > 0) {
+        throw new Error(`llm-pi-ai: provider "${provider}" sets both discoverModels and models; use one source of models`)
+      }
+      // `modelOverrides` is meaningful here: it lands on the discovered
+      // entries by id, which is how a gateway model gains reasoning efforts or
+      // corrected capacities the listing does not disclose.
+      if (source.api === undefined) {
+        throw new Error(`llm-pi-ai: provider "${provider}" enables discoverModels without api; discovery needs the wire protocol`)
+      }
+      if (source.baseURL === undefined) {
+        throw new Error(`llm-pi-ai: provider "${provider}" enables discoverModels without baseURL; discovery needs an endpoint`)
+      }
+      if (source.discoveryBaseURL !== undefined && source.discoveryBaseURL.length === 0) {
+        throw new Error(`llm-pi-ai: provider "${provider}" has an empty discoveryBaseURL`)
+      }
+      if (source.discoveryApi !== undefined && source.discoveryApi.length === 0) {
+        throw new Error(`llm-pi-ai: provider "${provider}" has an empty discoveryApi`)
+      }
+      const discoveredEfforts = source.discoveryReasoningEfforts
+      if (discoveredEfforts !== undefined && discoveredEfforts !== false
+        && Object.keys(discoveredEfforts).length === 0) {
+        throw new Error(`llm-pi-ai: provider "${provider}" has an empty discoveryReasoningEfforts; declare the`
+          + ' offered levels, set false for non-reasoning models, or omit the field')
+      }
+      for (const [field, value] of [
+        ['discoveryTimeoutMs', source.discoveryTimeoutMs], ['discoveryTtlMs', source.discoveryTtlMs],
+      ] as const) {
+        if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
+          throw new Error(`llm-pi-ai: provider "${provider}" ${field} must be a positive integer`)
+        }
+      }
+    }
+    if (!discoverModels && source.discoveryReasoningEfforts !== undefined) {
+      throw new Error(`llm-pi-ai: provider "${provider}" sets discoveryReasoningEfforts without discoverModels`)
+    }
     const streamIdleTimeoutMs = source.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
     if (!Number.isFinite(streamIdleTimeoutMs)
       || streamIdleTimeoutMs <= 0
@@ -468,12 +542,12 @@ export function resolveProfiles(
         ...source.api === undefined ? {} : { api: source.api },
         ...source.baseURL === undefined ? {} : { baseURL: source.baseURL },
         ...source.models === undefined ? {} : { models: source.models },
-        ...source.modelOverrides === undefined ? {} : { modelOverrides: source.modelOverrides },
+        ...source.modelOverrides === undefined || discoverModels ? {} : { modelOverrides: source.modelOverrides },
         ...source.compat === undefined ? {} : { compat: source.compat },
         defaultInput,
         defaultContextWindow: source.defaultContextWindow ?? DEFAULT_CONTEXT_WINDOW,
         defaultMaxTokens: source.defaultMaxTokens ?? DEFAULT_MAX_TOKENS,
-      }, validation)
+      }, validation, { allowEmpty: discoverModels })
       catalogError = catalog.modelErrors.values().next().value
       piProvider = buildProvider({
         provider,
@@ -492,6 +566,9 @@ export function resolveProfiles(
       ...rest,
       provider,
       displayName,
+      discoverModels,
+      discoveryTimeoutMs: source.discoveryTimeoutMs ?? 5_000,
+      discoveryTtlMs: source.discoveryTtlMs ?? 60_000,
       ...apiKeyEnv === undefined ? {} : { apiKeyEnv: credentialRef(apiKeyEnv) },
       streamIdleTimeoutMs,
       maxRequestImageBytes,
